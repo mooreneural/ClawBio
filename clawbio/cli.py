@@ -26,11 +26,13 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 
 from clawbio import __version__
 from clawbio.contract_alerts import append_contract_alert_log, normalise_contract_alerts
+from clawbio.common.skill_entry import DEMO_EXTRA_ARGS, NO_DEMO, detect_entry_point, run_flags
 from clawbio.common.skill_manifest import SkillManifestError, read_skill_manifest
 
 # --------------------------------------------------------------------------- #
@@ -1490,6 +1492,47 @@ def resolve_skill_name(name: str) -> str:
     return _folder_aliases().get(name, name)
 
 
+def _folder_skill(name: str) -> tuple[dict | None, str | None]:
+    """A skill folder with no SKILLS entry, as a SKILLS-style entry, or the reason it cannot run.
+
+    Read from the folder itself (SKILL.md + entry point), never from skills/catalog.json.
+    It gets only the standard contract: the script's own --input/--output/--demo, and no
+    extra flags (allowed_extra_flags is empty, so INT-001 holds). (None, None) means the
+    folder has no SKILL.md or no script, and the caller says so.
+    """
+    skill_dir = SKILLS_DIR / name
+    skill_md = skill_dir / "SKILL.md"
+    if not name or "/" in name or name.startswith(".") or not skill_md.is_file():
+        return None, None
+    found = detect_entry_point(skill_dir, name)
+    if found is None:
+        return None, None
+    script = found.resolve()
+    if not script.is_relative_to(skill_dir.resolve()):
+        return None, f"'{name}' has no `clawbio run` entry. Follow its SKILL.md ({skill_md})."
+    if script.suffix != ".py":
+        return None, (
+            f"'{name}' is not a Python skill ({script.name}), and `clawbio run` launches only "
+            f"Python scripts. Follow its SKILL.md ({skill_md})."
+        )
+    flags = set(run_flags(script))
+    if "--output" not in flags:
+        return None, (
+            f"'{name}' has no --output flag, so `clawbio run` cannot keep its files in the "
+            f"output folder. Follow its SKILL.md ({skill_md})."
+        )
+    demo_args = None
+    if "--demo" in flags and name not in NO_DEMO:
+        demo_args = ["--demo", *DEMO_EXTRA_ARGS.get(name, ())]
+    return {
+        "script": script,
+        "demo_args": demo_args,
+        "run_flags": flags,
+        "skill_md": skill_md,
+        "allowed_extra_flags": set(),
+    }, None
+
+
 def _unknown_skill_message(name: str) -> str:
     skill_md = SKILLS_DIR / name / "SKILL.md"
     if skill_md.is_file():
@@ -1551,7 +1594,10 @@ def list_skills() -> dict:
             )
             indicator = f"{GREEN}has script{RESET}" if has_script else f"{YELLOW}spec only{RESET}"
             print(f"  {DIM}{skill_dir.name:<20}{RESET} Agent-readable skill")
-            print(f"  {'':20} {DIM}[{indicator}] — SKILL.md only (not via clawbio run){RESET}")
+            if _folder_skill(skill_dir.name)[0]:
+                print(f"  {'':20} {DIM}[{indicator}] — clawbio run, standard flags only{RESET}")
+            else:
+                print(f"  {'':20} {DIM}[{indicator}] — SKILL.md only (not via clawbio run){RESET}")
             print()
     
     total = len(SKILLS) + len(md_only)
@@ -1706,7 +1752,7 @@ def _failure_message(exit_code: int, stderr: str) -> str:
 
 def _skill_version(skill_name: str) -> str:
     """The SKILL.md frontmatter version, so an audit record says which methodology ran."""
-    script = SKILLS.get(skill_name, {}).get("script")
+    script = SKILLS.get(skill_name, {}).get("script") or (_folder_skill(skill_name)[0] or {}).get("script")
     if not script:
         return "unknown"
     try:
@@ -1728,7 +1774,7 @@ def run_skill(
     Run a ClawBio skill as a subprocess.
 
     Returns a structured dict with success status, output paths, and logs.
-    Importable by any agent (RoboTerri, RoboIsaac, Claude Code).
+    Importable by any agent host (e.g. Claude Code).
 
     Every run is recorded as a skill_run span in the audit log, so a new skill
     is covered as soon as it is registered.
@@ -1775,9 +1821,18 @@ def _run_skill(
             timeout=timeout,
         )
 
-    # Validate skill
-    skill_info = SKILLS.get(skill_name)
-    if not skill_info:
+    # Validate skill: a SKILLS entry, else a catalog skill on the standard contract
+    skill_info, refusal = (SKILLS[skill_name], None) if skill_name in SKILLS else _folder_skill(skill_name)
+    if skill_info and "run_flags" in skill_info:
+        needed = "--demo" if demo else "--input" if input_path or profile_path else None
+        if needed and needed not in skill_info["run_flags"]:
+            refusal = (
+                f"'{skill_name}' has no {needed} flag, so `clawbio run` cannot run it that way. "
+                f"Follow its SKILL.md ({skill_info['skill_md']})."
+            )
+        elif demo and skill_info["demo_args"] is None:
+            refusal = f"'{skill_name}' has no catalog demo. Follow its SKILL.md ({skill_info['skill_md']})."
+    if refusal or not skill_info:
         return {
             "skill": skill_name,
             "success": False,
@@ -1785,7 +1840,7 @@ def _run_skill(
             "output_dir": None,
             "files": [],
             "stdout": "",
-            "stderr": _unknown_skill_message(skill_name),
+            "stderr": refusal or _unknown_skill_message(skill_name),
             "duration_seconds": 0,
         }
 
@@ -2625,6 +2680,7 @@ def main():
     run_parser.add_argument("--sample-detail", default=None, dest="sample_detail", help="Get sample details by ID (flow skill)")
     run_parser.add_argument("--execution-detail", default=None, dest="execution_detail", help="Get execution details by ID (flow skill)")
     run_parser.add_argument("--json", action="store_true", help="Output raw JSON (flow skill)")
+    run_parser.add_argument("--sealed", action="store_true", help="Print only delivery metadata as JSON, never report contents (for agent hosts). Hides results from the model; does not stop a skill uploading, e.g. --upload-sample")
 
     args, extra = parser.parse_known_args()
 
@@ -3192,15 +3248,32 @@ def main():
         if args.timeout == 300:
             run_timeout = SKILLS.get(args.skill, {}).get("default_timeout_seconds", args.timeout)
 
-        result = run_skill(
-            skill_name=args.skill,
-            input_path=args.input_path,
-            output_dir=args.output_dir,
-            demo=args.demo,
-            extra_args=extra or None,
-            timeout=run_timeout,
-            profile_path=getattr(args, "profile_path", None),
-        )
+        output_dir = args.output_dir
+        if args.sealed and not output_dir:
+            # Summary-mode skills print instead of writing a report, and sealed output drops stdout.
+            output_dir = str(DEFAULT_OUTPUT_ROOT / f"{args.skill}_{datetime.now():%Y%m%d_%H%M%S}")
+
+        with ExitStack() as stack:
+            if args.sealed:
+                # In-process runners can print progress before returning their
+                # result. Keep the sealed channel to one metadata JSON document.
+                sink = stack.enter_context(open(os.devnull, "w"))
+                stack.enter_context(redirect_stdout(sink))
+                stack.enter_context(redirect_stderr(sink))
+            result = run_skill(
+                skill_name=args.skill,
+                input_path=args.input_path,
+                output_dir=output_dir,
+                demo=args.demo,
+                extra_args=extra or None,
+                timeout=run_timeout,
+                profile_path=getattr(args, "profile_path", None),
+            )
+
+        if args.sealed:
+            from clawbio.privacy import seal_result
+            print(json.dumps(seal_result(result)))
+            sys.exit(0 if result["success"] else 1)
 
         # Summary mode: skill printed text to stdout — relay it directly
         if result["output_dir"] is None and result["success"] and result["stdout"]:
