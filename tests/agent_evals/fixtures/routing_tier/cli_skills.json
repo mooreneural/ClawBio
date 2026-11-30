@@ -1,6 +1,9 @@
 {
-  "_note": "Synthetic allowlists shaped like clawbio.cli.SKILLS. The flag sets are made up for the tests.",
+  "_note": "Synthetic allowlists shaped like clawbio.cli.SKILLS. The flag sets are made up for the tests. folder_runs: skills with no SKILLS entry that clawbio run launches from their folder (#962), with the standard flags each script defines and whether it has a demo.",
   "nfcore_aliases": ["sarek-pipeline"],
+  "folder_runs": {
+    "vcf-annotator": {"run_flags": ["--demo", "--input", "--output"], "demo": true}
+  },
   "skills": {
     "clinpgx": {"allowed_extra_flags": ["--gene", "--drug"]},
     "compare": {"allowed_extra_flags": ["--reference"]},

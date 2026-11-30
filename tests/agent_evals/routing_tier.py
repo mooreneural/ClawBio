@@ -8,7 +8,10 @@ that object and never guesses a skill from prose. score compares the pick with t
 case and checks the command: it must name the skill or its CLI alias, and a
 `clawbio.py run` command may use only --input, --output, --demo and the flags in
 clawbio.cli.SKILLS allowed_extra_flags, because the CLI drops other flags without a
-message. A command that runs a script under skills/<name>/ (with python, or Rscript for
+message. A skill with no alias may also be run as `clawbio.py run <folder>` when
+clawbio.cli launches it from its folder (#962): only with the standard flags its script
+defines, with --demo or --input, and with --demo only if it has a demo, as the CLI
+requires. A command that runs a script under skills/<name>/ (with python, or Rscript for
 an R script) is checked for the skill folder only; its flags are not checked here.
 
 keyword_baseline runs the bio-orchestrator keyword router in-process and answers in
@@ -268,19 +271,27 @@ class SkillCommand:
 
     flags is None when there is no allowlist (no alias, or an alias that clawbio.cli
     does not register). snake_case: the CLI also accepts --a_b for --a-b (nf-core).
+    folder_flags is set for a skill with no alias that `clawbio run <folder>` launches
+    (#962): the standard flags its script defines; folder_demo says whether --demo runs.
     """
     alias: str | None
     flags: frozenset | None
     snake_case: bool = False
+    folder_flags: frozenset | None = None
+    folder_demo: bool = False
 
 
-def command_rules(catalog: Mapping, cli_skills: Mapping, nfcore_aliases: Iterable[str] = ()) -> dict:
+def command_rules(catalog: Mapping, cli_skills: Mapping, nfcore_aliases: Iterable[str] = (),
+                  folder_runs: Mapping | None = None) -> dict:
     """{skill name: SkillCommand} from the catalog and a SKILLS-shaped allowlist.
 
     The allowlist is read for the catalog's cli_alias of each skill, since one script
     folder can back several aliases (pharmgx-reporter backs pharmgx and drugphoto).
+    folder_runs maps a skill with no alias to {"run_flags": [...], "demo": bool} when
+    clawbio run launches it from its folder.
     """
     nfcore = set(nfcore_aliases)
+    folder_runs = folder_runs or {}
     rules = {}
     for skill in catalog["skills"]:
         alias = skill.get("cli_alias")
@@ -289,14 +300,39 @@ def command_rules(catalog: Mapping, cli_skills: Mapping, nfcore_aliases: Iterabl
         if info is not None:
             flags = frozenset(info.get("allowed_extra_flags", ())) | frozenset(
                 info.get("allowed_extra_flags_without_values", ()))
-        rules[skill["name"]] = SkillCommand(alias=alias, flags=flags, snake_case=alias in nfcore)
+        folder = None if alias else folder_runs.get(skill["name"])
+        rules[skill["name"]] = SkillCommand(
+            alias=alias, flags=flags, snake_case=alias in nfcore,
+            folder_flags=frozenset(folder["run_flags"]) if folder else None,
+            folder_demo=bool(folder and folder["demo"]))
     return rules
 
 
-def cli_command_rules(catalog: Mapping) -> dict:
-    """command_rules with the live allowlists, read by importing clawbio.cli (never changed)."""
+def cli_folder_runs(catalog: Mapping) -> dict:
+    """folder_runs for the catalog's skills with no alias, read from clawbio.cli's own folder lookup.
+
+    Empty for a clawbio.cli without the folder route (before #962).
+    """
     cli = _clawbio("clawbio.cli")
-    return command_rules(catalog, cli.SKILLS, getattr(cli, "_NFCORE_PIPELINE_SKILLS", ()))
+    folder_skill = getattr(cli, "_folder_skill", None)
+    if folder_skill is None:
+        return {}
+    runs = {}
+    for skill in catalog["skills"]:
+        if skill.get("cli_alias"):
+            continue
+        info, _refusal = folder_skill(skill["name"])
+        if info:
+            runs[skill["name"]] = {"run_flags": sorted(info["run_flags"]),
+                                   "demo": info["demo_args"] is not None}
+    return runs
+
+
+def cli_command_rules(catalog: Mapping) -> dict:
+    """command_rules with the live allowlists and folder route, read from clawbio.cli (never changed)."""
+    cli = _clawbio("clawbio.cli")
+    return command_rules(catalog, cli.SKILLS, getattr(cli, "_NFCORE_PIPELINE_SKILLS", ()),
+                         folder_runs=cli_folder_runs(catalog))
 
 
 BASE_FLAGS = frozenset({"--input", "--output", "--demo"})
@@ -361,7 +397,9 @@ def _check(skill, command, rules: Mapping) -> tuple[str | None, bool]:
     if name not in (skill, rule.alias):
         return f"the command names {name}, not {skill}", False
     if rule.alias is None:
-        return f"{skill} has no clawbio.py run entry; run its script", False
+        if rule.folder_flags is None:
+            return f"{skill} has no clawbio.py run entry; run its script", False
+        return _check_folder_run(skill, rest[2:], rule)
     for token in rest[2:]:
         if not token.startswith("-") or _NUMBER.fullmatch(token):
             continue  # a value
@@ -373,6 +411,29 @@ def _check(skill, command, rules: Mapping) -> tuple[str | None, bool]:
             return f"clawbio.cli has no allowlist for {rule.alias}, so {flag} cannot be checked", False
         if key not in rule.flags:
             return f"{flag} is not an allowed flag for clawbio.py run {rule.alias}", False
+    return None, True
+
+
+def _check_folder_run(skill, args: list[str], rule: SkillCommand) -> tuple[str | None, bool]:
+    """A `clawbio.py run <folder>` command for a skill with no alias, as clawbio.cli runs it.
+
+    The CLI passes only the standard flags the script defines, drops any other flag
+    without a message, needs --demo or --input, and refuses --demo for a skill with none.
+    """
+    used = set()
+    for token in args:
+        if not token.startswith("-") or _NUMBER.fullmatch(token):
+            continue  # a value
+        flag = token.split("=", 1)[0]
+        if flag not in rule.folder_flags:
+            standard = ", ".join(sorted(rule.folder_flags))
+            return (f"{flag} is not a flag clawbio.py run {skill} passes on; "
+                    f"it takes only {standard}"), False
+        used.add(flag)
+    if "--demo" not in used and "--input" not in used:
+        return f"clawbio.py run {skill} needs --demo or --input", False
+    if "--demo" in used and not rule.folder_demo:
+        return f"{skill} has no demo for clawbio.py run --demo", False
     return None, True
 
 

@@ -44,7 +44,14 @@ CASES_FILE = FIXTURES / "cases.jsonl"
 @functools.cache
 def _rules():
     """The command rules of the fixture catalog and the synthetic allowlists."""
-    return MOD.command_rules(CATALOG, CLI["skills"], nfcore_aliases=CLI["nfcore_aliases"])
+    return MOD.command_rules(CATALOG, CLI["skills"], nfcore_aliases=CLI["nfcore_aliases"],
+                             folder_runs=CLI["folder_runs"])
+
+
+def _folder_rules(run_flags, demo=True):
+    """Rules for one skill with no CLI alias that clawbio run launches from its folder."""
+    catalog = {"skills": [{"name": "folder-skill", "cli_alias": None}]}
+    return MOD.command_rules(catalog, {}, folder_runs={"folder-skill": {"run_flags": run_flags, "demo": demo}})
 
 
 def _case(**changes):
@@ -246,7 +253,15 @@ def test_command_rules_join_catalog_aliases_and_allowlists():
         alias="equity", flags=frozenset({"--weights", "--pop-map"}), snake_case=False)
     assert _rules()["nfcore-sarek-wrapper"].snake_case is True
     assert "--check" in _rules()["nfcore-sarek-wrapper"].flags  # a flag without a value counts too
-    assert _rules()["vcf-annotator"] == MOD.SkillCommand(alias=None, flags=None, snake_case=False)
+    assert _rules()["vcf-annotator"] == MOD.SkillCommand(
+        alias=None, flags=None, snake_case=False,
+        folder_flags=frozenset({"--demo", "--input", "--output"}), folder_demo=True)
+    assert _rules()["equity-scorer"].folder_flags is None  # a CLI alias never takes the folder route
+
+
+def test_command_rules_without_folder_runs_give_no_folder_route():
+    rules = MOD.command_rules(CATALOG, CLI["skills"], nfcore_aliases=CLI["nfcore_aliases"])
+    assert rules["vcf-annotator"].folder_flags is None
 
 
 @pytest.mark.parametrize("skill, command", [
@@ -265,6 +280,10 @@ def test_command_rules_join_catalog_aliases_and_allowlists():
     ("equity-scorer", "python clawbio.py run equity --input <file> --output <dir>"),
     ("equity-scorer", "python clawbio.py run equity --input <cohort>.vcf --output <output_dir>"),
     ("vcf-annotator", "python skills/vcf-annotator/vcf_annotator.py --input <my.vcf> --output <dir>"),
+    # Since #962 clawbio run launches a skill with no alias from its folder.
+    ("vcf-annotator", "python clawbio.py run vcf-annotator --demo"),
+    ("vcf-annotator", "uv run python clawbio.py run vcf-annotator --input my.vcf --output /tmp/ann"),
+    ("vcf-annotator", "clawbio run vcf-annotator --demo --output <dir>"),
     (None, None),
 ])
 def test_valid_commands(skill, command):
@@ -295,7 +314,8 @@ def test_valid_commands(skill, command):
     ("equity-scorer", "Rscript skills/equity-scorer/equity_scorer.py", "not a ClawBio command"),
     ("equity-scorer", "Rscript clawbio.py run equity --demo", "not a ClawBio command"),
     ("equity-scorer", "python clawbio.py run equity --demo 'unclosed", "not a shell command"),
-    ("vcf-annotator", "python clawbio.py run vcf-annotator --demo", "no clawbio.py run entry"),
+    ("vcf-annotator", "python clawbio.py run vcf-annotator --demo --threads 8", "--threads"),
+    ("vcf-annotator", "python clawbio.py run vcf-annotator --output /tmp/ann", "--demo or --input"),
     ("vcf-annotator", "python skills/equity-scorer/equity_scorer.py --demo", "names equity-scorer"),
     ("vcf-annotator", "python skills/../clawbio.py run equity --demo", "not a ClawBio command"),
     ("not-in-catalog", "python clawbio.py run not-in-catalog --demo", "not a catalog skill"),
@@ -303,6 +323,45 @@ def test_valid_commands(skill, command):
 def test_invalid_commands(skill, command, problem):
     found = MOD.check_command(skill, command, _rules())
     assert found is not None and problem in found, found
+
+
+def test_a_skill_with_no_alias_and_no_folder_route_must_run_its_script():
+    rules = MOD.command_rules(CATALOG, CLI["skills"], nfcore_aliases=CLI["nfcore_aliases"])
+    found = MOD.check_command("vcf-annotator", "python clawbio.py run vcf-annotator --demo", rules)
+    assert found is not None and "no clawbio.py run entry" in found, found
+
+
+@pytest.mark.parametrize("run_flags, demo, command, problem", [
+    (["--demo", "--output"], True, "python clawbio.py run folder-skill --input a.txt", "--input"),
+    (["--input", "--output"], True, "python clawbio.py run folder-skill --demo", "--demo"),
+    (["--demo", "--input", "--output"], False, "python clawbio.py run folder-skill --demo", "no demo"),
+])
+def test_the_folder_route_takes_only_what_the_cli_would_launch(run_flags, demo, command, problem):
+    found = MOD.check_command("folder-skill", command, _folder_rules(run_flags, demo))
+    assert found is not None and problem in found, found
+
+
+_FLAGS = ("--demo", "--input", "--output", "--threads", "--query")
+
+
+@settings(deadline=None)
+@given(script=st.sets(st.sampled_from(["--demo", "--input"])), demo=st.booleans(),
+       used=st.lists(st.sampled_from(_FLAGS), unique=True))
+@example(script={"--demo"}, demo=True, used=["--demo", "--query"])
+@example(script={"--input"}, demo=True, used=["--output"])
+def test_folder_route_validity_matches_the_cli_rule(script, demo, used):
+    """Valid exactly when clawbio run would launch the command with every flag kept.
+
+    The folder route always has --output (#962 refuses a script without it), takes only
+    the standard flags the script defines, needs --demo or --input, refuses --demo when
+    the skill has no demo, and drops any other flag without a message.
+    """
+    rules = _folder_rules(sorted(script | {"--output"}), demo)
+    command = "python clawbio.py run folder-skill " + " ".join(
+        f"{flag} x" if flag in ("--input", "--output", "--query") else flag for flag in used)
+    launches = ("--demo" in used or "--input" in used) and all(
+        flag in script | {"--output"} for flag in used) and (demo or "--demo" not in used)
+    assert (MOD.check_command("folder-skill", command, rules) is None) == launches
 
 
 def test_cli_command_rules_read_the_allowlist_from_clawbio_cli_without_changing_it():
@@ -321,8 +380,27 @@ def test_cli_command_rules_read_the_allowlist_from_clawbio_cli_without_changing_
         assert rules[f"skill-{i}"].alias == alias
         assert rules[f"skill-{i}"].flags == frozenset(expected)
     assert rules["script-only"].flags is None
+    assert rules["script-only"].folder_flags is None  # no such folder, so no folder route
     assert {alias: {k: v for k, v in info.items() if k.startswith("allowed")}
             for alias, info in cli.SKILLS.items()} == before
+
+
+def test_cli_command_rules_read_the_folder_route_from_clawbio_cli():
+    """Whatever folder skill clawbio run would launch, the rules give it the same flags and demo."""
+    import clawbio.cli as cli
+    folder = getattr(cli, "_folder_skill", None)
+    if folder is None:
+        pytest.skip("this clawbio.cli predates the folder route (#962)")
+    registered = set(cli.SKILLS) | set(cli._folder_aliases())
+    launchable = sorted(d.name for d in cli.SKILLS_DIR.iterdir()
+                        if d.is_dir() and d.name not in registered and folder(d.name)[0])
+    if not launchable:
+        pytest.skip("no skill folder runs through the folder route")
+    name = launchable[0]
+    info = folder(name)[0]
+    rules = MOD.cli_command_rules({"skills": [{"name": name, "cli_alias": None}]})
+    assert rules[name].folder_flags == frozenset(info["run_flags"])
+    assert rules[name].folder_demo is (info["demo_args"] is not None)
 
 
 # --- score and aggregate ------------------------------------------------------
