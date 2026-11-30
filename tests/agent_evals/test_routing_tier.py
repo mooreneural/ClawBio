@@ -280,6 +280,7 @@ def test_command_rules_without_folder_runs_give_no_folder_route():
     ("equity-scorer", "python clawbio.py run equity --input <file> --output <dir>"),
     ("equity-scorer", "python clawbio.py run equity --input <cohort>.vcf --output <output_dir>"),
     ("vcf-annotator", "python skills/vcf-annotator/vcf_annotator.py --input <my.vcf> --output <dir>"),
+    ("equity-scorer", "python clawbio.py run equity --input <23andMe_file> --output <dir>"),  # from the pilot
     # Since #962 clawbio run launches a skill with no alias from its folder.
     ("vcf-annotator", "python clawbio.py run vcf-annotator --demo"),
     ("vcf-annotator", "uv run python clawbio.py run vcf-annotator --input my.vcf --output /tmp/ann"),

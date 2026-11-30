@@ -344,7 +344,7 @@ _INTERPRETER = {"Rscript": "R"}  # besides python: claw-amplicon-qc's demo is an
 _SCRIPT = re.compile(r"skills/([^/]+)/(?:(?!\.\.?/)[^/]+/)*(?!\.\.?$)[^/]+\.(py|R)")
 
 
-_PLACEHOLDER = re.compile(r"<[A-Za-z][A-Za-z0-9_./-]*>")
+_PLACEHOLDER = re.compile(r"<[A-Za-z0-9][A-Za-z0-9_./-]*>")
 
 
 def _snake(flag: str) -> str:
