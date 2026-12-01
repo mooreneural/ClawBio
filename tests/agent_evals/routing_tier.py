@@ -6,14 +6,16 @@ routing rules and the compact index from routing_index.render_index, and asks fo
 JSON object, {"skill": name or null, "command": string or null}. parse_answer reads
 that object and never guesses a skill from prose. score compares the pick with the
 case and checks the command: it must name the skill or its CLI alias, and a
-`clawbio.py run` command may use only --input, --output, --demo and the flags in
-clawbio.cli.SKILLS allowed_extra_flags, and a word only as the value of a flag that
-takes one, because the CLI refuses any other flag or word (#980; before it, the CLI
-dropped them without a message). A skill with no alias may also be run as `clawbio.py run <folder>` when
-clawbio.cli launches it from its folder (#962): only with the standard flags its script
-defines, with --demo or --input, and with --demo only if it has a demo, as the CLI
-requires. A command that runs a script under skills/<name>/ (with python, or Rscript for
-an R script) is checked for the skill folder only; its flags are not checked here.
+`clawbio.py run` command may use only --input, --output, --demo, the flags in
+clawbio.cli.SKILLS allowed_extra_flags and the run command's own --sealed, --sandbox,
+--timeout and --profile, with a word only as the value of a flag that takes one,
+because the CLI refuses any other flag or word (#980; before it, the CLI dropped them
+without a message). A skill with no alias may also be run as `clawbio.py run <folder>`
+when clawbio.cli launches it from its folder (#962): only with the standard flags its
+script defines, with --demo or --input, and with --demo only if it has a demo, as the
+CLI requires. A command that runs a script under skills/<name>/ (with python, or
+Rscript for an R script) is checked for the skill folder only; its flags are not
+checked here.
 
 keyword_baseline runs the bio-orchestrator keyword router in-process and answers in
 the same shape, so the same scorer reads it. It gives no command.
@@ -341,6 +343,11 @@ def cli_command_rules(catalog: Mapping) -> dict:
 
 BASE_FLAGS = frozenset({"--input", "--output", "--demo"})
 BASE_VALUE_FLAGS = frozenset({"--input", "--output"})
+# The run command's own options, which clawbio.py run takes for every skill:
+# switches (--sealed since #720, --sandbox since #976) and options with a value.
+RUNNER_SWITCHES = frozenset({"--sealed", "--sandbox"})
+RUNNER_VALUE_FLAGS = frozenset({"--timeout", "--profile"})
+RUNNER_FLAGS = RUNNER_SWITCHES | RUNNER_VALUE_FLAGS
 _OPERATOR = re.compile(r"[;&|<>()]+")
 _PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 _NUMBER = re.compile(r"-\d[\d.eE+-]*")
@@ -410,13 +417,13 @@ def _check(skill, command, rules: Mapping) -> tuple[str | None, bool]:
             continue  # a value
         flag = token.split("=", 1)[0]
         key = _snake(flag) if rule.snake_case else flag
-        if key in BASE_FLAGS:
+        if key in BASE_FLAGS or key in RUNNER_FLAGS:
             continue
         if rule.flags is None:
             return f"clawbio.cli has no allowlist for {rule.alias}, so {flag} cannot be checked", False
         if key not in rule.flags:
             return f"{flag} is not an allowed flag for clawbio.py run {rule.alias}", False
-    value_flags = BASE_VALUE_FLAGS | ((rule.flags or frozenset()) - rule.switches)
+    value_flags = BASE_VALUE_FLAGS | RUNNER_VALUE_FLAGS | ((rule.flags or frozenset()) - rule.switches)
     if _stray_value(rest[2:], value_flags, _snake if rule.snake_case else None):
         return f"a stray value: a word that is no flag's value, which clawbio.py run {rule.alias} refuses", False
     return None, True
@@ -451,12 +458,14 @@ def _check_folder_run(skill, args: list[str], rule: SkillCommand) -> tuple[str |
         if not token.startswith("-") or _NUMBER.fullmatch(token):
             continue  # a value
         flag = token.split("=", 1)[0]
+        if flag in RUNNER_FLAGS:
+            continue
         if flag not in rule.folder_flags:
             standard = ", ".join(sorted(rule.folder_flags))
             return (f"{flag} is not a flag clawbio.py run {skill} takes; "
                     f"it takes only {standard}"), False
         used.add(flag)
-    if _stray_value(args, BASE_VALUE_FLAGS):
+    if _stray_value(args, BASE_VALUE_FLAGS | RUNNER_VALUE_FLAGS):
         return f"a stray value: a word that is no flag's value, which clawbio.py run {skill} refuses", False
     if "--demo" not in used and "--input" not in used:
         return f"clawbio.py run {skill} needs --demo or --input", False

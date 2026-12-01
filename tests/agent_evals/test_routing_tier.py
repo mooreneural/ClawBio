@@ -286,6 +286,11 @@ def test_command_rules_without_folder_runs_give_no_folder_route():
     ("vcf-annotator", "python clawbio.py run vcf-annotator --demo"),
     ("vcf-annotator", "uv run python clawbio.py run vcf-annotator --input my.vcf --output /tmp/ann"),
     ("vcf-annotator", "clawbio run vcf-annotator --demo --output <dir>"),
+    # The run command's own options, which it takes for every skill (#720, #976).
+    ("equity-scorer", "python clawbio.py run equity --demo --sandbox"),
+    ("equity-scorer", "uv run python clawbio.py run equity --input a.vcf --sealed --timeout 600"),
+    ("equity-scorer", "python clawbio.py run equity --profile patient.json --demo"),
+    ("vcf-annotator", "python clawbio.py run vcf-annotator --demo --sandbox --sealed"),
     (None, None),
 ])
 def test_valid_commands(skill, command):
@@ -325,6 +330,8 @@ def test_valid_commands(skill, command):
     ("equity-scorer", "python clawbio.py run equity --pop-map=p.csv q.csv --demo", "stray value"),
     ("nfcore-sarek-wrapper", "python clawbio.py run sarek-pipeline --input s.csv --check yes", "stray value"),
     ("vcf-annotator", "python clawbio.py run vcf-annotator --demo now", "stray value"),
+    ("equity-scorer", "python clawbio.py run equity --demo --sandbox yes", "stray value"),  # a switch takes no value
+    ("vcf-annotator", "python clawbio.py run vcf-annotator --sandbox --output /tmp/a", "--demo or --input"),
     ("vcf-annotator", "python skills/equity-scorer/equity_scorer.py --demo", "names equity-scorer"),
     ("vcf-annotator", "python skills/../clawbio.py run equity --demo", "not a ClawBio command"),
     ("not-in-catalog", "python clawbio.py run not-in-catalog --demo", "not a catalog skill"),
