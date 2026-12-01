@@ -253,6 +253,7 @@ def test_command_rules_join_catalog_aliases_and_allowlists():
         alias="equity", flags=frozenset({"--weights", "--pop-map"}), snake_case=False)
     assert _rules()["nfcore-sarek-wrapper"].snake_case is True
     assert "--check" in _rules()["nfcore-sarek-wrapper"].flags  # a flag without a value counts too
+    assert _rules()["nfcore-sarek-wrapper"].switches == frozenset({"--check"})  # and takes no value
     assert _rules()["vcf-annotator"] == MOD.SkillCommand(
         alias=None, flags=None, snake_case=False,
         folder_flags=frozenset({"--demo", "--input", "--output"}), folder_demo=True)
@@ -317,6 +318,13 @@ def test_valid_commands(skill, command):
     ("equity-scorer", "python clawbio.py run equity --demo 'unclosed", "not a shell command"),
     ("vcf-annotator", "python clawbio.py run vcf-annotator --demo --threads 8", "--threads"),
     ("vcf-annotator", "python clawbio.py run vcf-annotator --output /tmp/ann", "--demo or --input"),
+    # Since #980 the CLI refuses a word that is no flag's value instead of dropping it.
+    ("equity-scorer", "python clawbio.py run equity --demo extra", "stray value"),
+    ("equity-scorer", "python clawbio.py run equity extra --demo", "stray value"),
+    ("equity-scorer", "python clawbio.py run equity --input a.vcf b.vcf", "stray value"),
+    ("equity-scorer", "python clawbio.py run equity --pop-map=p.csv q.csv --demo", "stray value"),
+    ("nfcore-sarek-wrapper", "python clawbio.py run sarek-pipeline --input s.csv --check yes", "stray value"),
+    ("vcf-annotator", "python clawbio.py run vcf-annotator --demo now", "stray value"),
     ("vcf-annotator", "python skills/equity-scorer/equity_scorer.py --demo", "names equity-scorer"),
     ("vcf-annotator", "python skills/../clawbio.py run equity --demo", "not a ClawBio command"),
     ("not-in-catalog", "python clawbio.py run not-in-catalog --demo", "not a catalog skill"),
@@ -340,6 +348,33 @@ def test_a_skill_with_no_alias_and_no_folder_route_must_run_its_script():
 def test_the_folder_route_takes_only_what_the_cli_would_launch(run_flags, demo, command, problem):
     found = MOD.check_command("folder-skill", command, _folder_rules(run_flags, demo))
     assert found is not None and problem in found, found
+
+
+_EQUITY_TOKENS = ("--demo", "--input", "--output", "--weights", "--pop-map", "--pop-map=p.csv", "w.json", "x")
+
+
+def _stray(tokens, value_flags):
+    """The CLI's rule since #980: a word is a value only right after a flag that takes one."""
+    expecting = False
+    for token in tokens:
+        if token.startswith("-"):
+            expecting = token in value_flags and "=" not in token
+        elif expecting:
+            expecting = False
+        else:
+            return True
+    return False
+
+
+@settings(deadline=None)
+@given(tokens=st.lists(st.sampled_from(_EQUITY_TOKENS), max_size=6))
+@example(tokens=["--demo", "x"])
+@example(tokens=["--input", "x", "x"])
+def test_a_word_that_is_no_flags_value_is_a_stray_value(tokens):
+    """equity's allowlist (--weights, --pop-map) takes values, as --input and --output do."""
+    found = MOD.check_command("equity-scorer", "python clawbio.py run equity " + " ".join(tokens), _rules())
+    stray = _stray(tokens, {"--input", "--output", "--weights", "--pop-map"})
+    assert (found is not None and "stray value" in found) == stray, found
 
 
 _FLAGS = ("--demo", "--input", "--output", "--threads", "--query")

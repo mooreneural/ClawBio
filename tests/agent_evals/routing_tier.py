@@ -7,8 +7,9 @@ JSON object, {"skill": name or null, "command": string or null}. parse_answer re
 that object and never guesses a skill from prose. score compares the pick with the
 case and checks the command: it must name the skill or its CLI alias, and a
 `clawbio.py run` command may use only --input, --output, --demo and the flags in
-clawbio.cli.SKILLS allowed_extra_flags, because the CLI drops other flags without a
-message. A skill with no alias may also be run as `clawbio.py run <folder>` when
+clawbio.cli.SKILLS allowed_extra_flags, and a word only as the value of a flag that
+takes one, because the CLI refuses any other flag or word (#980; before it, the CLI
+dropped them without a message). A skill with no alias may also be run as `clawbio.py run <folder>` when
 clawbio.cli launches it from its folder (#962): only with the standard flags its script
 defines, with --demo or --input, and with --demo only if it has a demo, as the CLI
 requires. A command that runs a script under skills/<name>/ (with python, or Rscript for
@@ -273,12 +274,14 @@ class SkillCommand:
     does not register). snake_case: the CLI also accepts --a_b for --a-b (nf-core).
     folder_flags is set for a skill with no alias that `clawbio run <folder>` launches
     (#962): the standard flags its script defines; folder_demo says whether --demo runs.
+    switches are the allowed flags that take no value (allowed_extra_flags_without_values).
     """
     alias: str | None
     flags: frozenset | None
     snake_case: bool = False
     folder_flags: frozenset | None = None
     folder_demo: bool = False
+    switches: frozenset = frozenset()
 
 
 def command_rules(catalog: Mapping, cli_skills: Mapping, nfcore_aliases: Iterable[str] = (),
@@ -297,14 +300,15 @@ def command_rules(catalog: Mapping, cli_skills: Mapping, nfcore_aliases: Iterabl
         alias = skill.get("cli_alias")
         info = cli_skills.get(alias) if alias else None
         flags = None
+        switches = frozenset()
         if info is not None:
-            flags = frozenset(info.get("allowed_extra_flags", ())) | frozenset(
-                info.get("allowed_extra_flags_without_values", ()))
+            switches = frozenset(info.get("allowed_extra_flags_without_values", ()))
+            flags = frozenset(info.get("allowed_extra_flags", ())) | switches
         folder = None if alias else folder_runs.get(skill["name"])
         rules[skill["name"]] = SkillCommand(
             alias=alias, flags=flags, snake_case=alias in nfcore,
             folder_flags=frozenset(folder["run_flags"]) if folder else None,
-            folder_demo=bool(folder and folder["demo"]))
+            folder_demo=bool(folder and folder["demo"]), switches=switches)
     return rules
 
 
@@ -336,6 +340,7 @@ def cli_command_rules(catalog: Mapping) -> dict:
 
 
 BASE_FLAGS = frozenset({"--input", "--output", "--demo"})
+BASE_VALUE_FLAGS = frozenset({"--input", "--output"})
 _OPERATOR = re.compile(r"[;&|<>()]+")
 _PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 _NUMBER = re.compile(r"-\d[\d.eE+-]*")
@@ -411,14 +416,35 @@ def _check(skill, command, rules: Mapping) -> tuple[str | None, bool]:
             return f"clawbio.cli has no allowlist for {rule.alias}, so {flag} cannot be checked", False
         if key not in rule.flags:
             return f"{flag} is not an allowed flag for clawbio.py run {rule.alias}", False
+    value_flags = BASE_VALUE_FLAGS | ((rule.flags or frozenset()) - rule.switches)
+    if _stray_value(rest[2:], value_flags, _snake if rule.snake_case else None):
+        return f"a stray value: a word that is no flag's value, which clawbio.py run {rule.alias} refuses", False
     return None, True
+
+
+def _stray_value(args: list[str], value_flags: frozenset, normalise=None) -> bool:
+    """Whether a word is no flag's value, so the CLI refuses the run (#980).
+
+    A word is a value only right after a flag that takes one, written without "=".
+    """
+    expecting = False
+    for token in args:
+        if token.startswith("-") and not _NUMBER.fullmatch(token):
+            flag = token.split("=", 1)[0]
+            key = normalise(flag) if normalise else flag
+            expecting = "=" not in token and key in value_flags
+        elif expecting:
+            expecting = False
+        else:
+            return True
+    return False
 
 
 def _check_folder_run(skill, args: list[str], rule: SkillCommand) -> tuple[str | None, bool]:
     """A `clawbio.py run <folder>` command for a skill with no alias, as clawbio.cli runs it.
 
-    The CLI passes only the standard flags the script defines, drops any other flag
-    without a message, needs --demo or --input, and refuses --demo for a skill with none.
+    The CLI passes only the standard flags the script defines, refuses any other flag
+    or stray value (#980), needs --demo or --input, and refuses --demo for a skill with none.
     """
     used = set()
     for token in args:
@@ -427,9 +453,11 @@ def _check_folder_run(skill, args: list[str], rule: SkillCommand) -> tuple[str |
         flag = token.split("=", 1)[0]
         if flag not in rule.folder_flags:
             standard = ", ".join(sorted(rule.folder_flags))
-            return (f"{flag} is not a flag clawbio.py run {skill} passes on; "
+            return (f"{flag} is not a flag clawbio.py run {skill} takes; "
                     f"it takes only {standard}"), False
         used.add(flag)
+    if _stray_value(args, BASE_VALUE_FLAGS):
+        return f"a stray value: a word that is no flag's value, which clawbio.py run {skill} refuses", False
     if "--demo" not in used and "--input" not in used:
         return f"clawbio.py run {skill} needs --demo or --input", False
     if "--demo" in used and not rule.folder_demo:
